@@ -6,6 +6,7 @@
  * for diseases, genes, phenotypes, and their associations.
  */
 
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -51,6 +52,25 @@ const api: AxiosInstance = axios.create({
 // Method handlers
 // ---------------------------------------------------------------------------
 
+api.interceptors.response.use((response) => {
+  const data = response.data;
+  if (response.config.url?.startsWith('/entity/')) {
+    if (typeof data?.id !== 'string')
+      throw new Error('Invalid Monarch entity response');
+  } else if (
+    !Number.isInteger(data?.total) ||
+    !Array.isArray(data.items) ||
+    data.items.some((item: any) =>
+      response.config.url === '/search'
+        ? !item?.id
+        : !item?.subject || !item?.object,
+    )
+  ) {
+    throw new Error('Invalid Monarch result page');
+  }
+  return response;
+});
+
 async function search(args: Record<string, unknown>) {
   const query = args.query as string | undefined;
   if (!query) return err('query is required');
@@ -78,7 +98,7 @@ async function getEntity(args: Record<string, unknown>) {
   const id = args.id as string | undefined;
   if (!id) return err('id is required');
 
-  const res = await api.get(`/entity/${id}`);
+  const res = await api.get(`/entity/${encodeURIComponent(id)}`);
   const d = res.data;
 
   return txt({
@@ -109,14 +129,15 @@ async function getAssociations(args: Record<string, unknown>) {
   const id = args.id as string | undefined;
   if (!id) return err('id is required');
 
-  const params: Record<string, unknown> = { limit: (args.limit as number) || 20 };
+  const params: Record<string, unknown> = {
+    limit: (args.limit as number) || 20,
+  };
 
-  // Try subject first, but allow caller to specify direction via category hints
   if (args.category) {
     params.subject = id;
     params.object_category = args.category;
   } else {
-    params.subject = id;
+    params.entity = id;
   }
 
   const res = await api.get('/association', { params });
@@ -256,8 +277,16 @@ async function getDiseasePhenotypes(args: Record<string, unknown>) {
 
   return txt({
     disease_id: diseaseId,
-    total: allPhenotypes.length,
-    phenotypes: allPhenotypes,
+    returned: Math.min(limit, allPhenotypes.length),
+    association_totals: {
+      as_object: res1.data.total,
+      as_subject: res2.data.total,
+    },
+    phenotypes: allPhenotypes.slice(0, limit),
+    truncated:
+      allPhenotypes.length > limit ||
+      res1.data.total > res1.data.items.length ||
+      res2.data.total > res2.data.items.length,
   });
 }
 
@@ -296,7 +325,10 @@ async function phenotypeGeneSearch(args: Record<string, unknown>) {
   const limit = (args.limit as number) || 20;
 
   // For each HPO term, fetch associated genes
-  const geneMatchCount = new Map<string, { label: string; count: number; matched_phenotypes: string[] }>();
+  const geneMatchCount = new Map<
+    string,
+    { label: string; count: number; matched_phenotypes: string[] }
+  >();
 
   const results = await Promise.all(
     hpoIds.map(async (hpoId) => {
@@ -307,7 +339,11 @@ async function phenotypeGeneSearch(args: Record<string, unknown>) {
           limit: 100, // fetch more to get good coverage
         },
       });
-      return { hpoId, items: res.data.items || [] };
+      return {
+        hpoId,
+        items: res.data.items,
+        truncated: res.data.total > res.data.items.length,
+      };
     }),
   );
 
@@ -347,6 +383,8 @@ async function phenotypeGeneSearch(args: Record<string, unknown>) {
     input_hpo_ids: hpoIds,
     total_candidate_genes: geneMatchCount.size,
     top_candidates: ranked,
+    truncated:
+      results.some((result) => result.truncated) || geneMatchCount.size > limit,
   });
 }
 
@@ -371,7 +409,7 @@ const server = new Server(
   { capabilities: { tools: {} } },
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
+const catalog = {
   tools: [
     {
       name: 'monarch_data',
@@ -379,9 +417,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         'Query the Monarch Initiative knowledge graph for disease-gene-phenotype associations. Search entities, look up genes for diseases, find phenotypes, and rank candidate genes by matching HPO phenotypes (rare disease gene finder).',
       inputSchema: {
         type: 'object' as const,
+        additionalProperties: false,
         properties: {
           method: {
             type: 'string',
+            pattern: '\\S',
             enum: METHODS as unknown as string[],
             description: [
               'search - Full text search for entities (genes, diseases, phenotypes)',
@@ -397,35 +437,50 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           query: {
             type: 'string',
+            pattern: '\\S',
             description: 'Search text for the search method.',
           },
           id: {
             type: 'string',
-            description: 'Entity ID (HP:0001250, MONDO:0007739, HGNC:1100, etc.) for get_entity and get_associations.',
+            pattern: '\\S',
+            description:
+              'Entity ID (HP:0001250, MONDO:0007739, HGNC:1100, etc.) for get_entity and get_associations.',
           },
           disease_id: {
             type: 'string',
-            description: 'Disease ID (MONDO: or OMIM:) for get_disease_genes and get_disease_phenotypes.',
+            pattern: '\\S',
+            description:
+              'Disease ID (MONDO: or OMIM:) for get_disease_genes and get_disease_phenotypes.',
           },
           gene_id: {
             type: 'string',
-            description: 'Gene ID (HGNC: or NCBIGene:) for get_gene_diseases and get_gene_phenotypes.',
+            pattern: '\\S',
+            description:
+              'Gene ID (HGNC: or NCBIGene:) for get_gene_diseases and get_gene_phenotypes.',
           },
           hpo_id: {
             type: 'string',
+            pattern: '\\S',
             description: 'HPO term ID (HP:) for get_phenotype_genes.',
           },
           hpo_ids: {
             type: 'array',
-            items: { type: 'string' },
+            minItems: 1,
+            maxItems: 10,
+            uniqueItems: true,
+            items: { type: 'string', pattern: '\\S' },
             description: 'Array of HPO IDs for phenotype_gene_search (max 10).',
           },
           category: {
             type: 'string',
-            description: 'Entity category filter for search (e.g., biolink:Gene, biolink:Disease, biolink:PhenotypicFeature).',
+            pattern: '\\S',
+            description:
+              'Entity category filter for search (e.g., biolink:Gene, biolink:Disease, biolink:PhenotypicFeature).',
           },
           limit: {
             type: 'integer',
+            minimum: 1,
+            maximum: 100,
             description: 'Max results (default: 20).',
           },
         },
@@ -433,7 +488,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
   ],
-}));
+};
+const ajv = new AjvJsonSchemaValidator();
+const validators = new Map(
+  catalog.tools.map((tool) => [tool.name, ajv.getValidator(tool.inputSchema)]),
+);
+server.setRequestHandler(ListToolsRequestSchema, async () => catalog);
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (request.params.name !== 'monarch_data') {
@@ -441,6 +501,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+  const check = validators.get(request.params.name)!(args);
+  if (!check.valid) return err(check.errorMessage);
+  if (args.id === '.' || args.id === '..') return err('Invalid entity ID');
   const method = args.method as string;
 
   try {
@@ -469,7 +532,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   } catch (e: unknown) {
     const axErr = e as AxiosError;
     if (axErr.response) {
-      return err(`Monarch API ${axErr.response.status}: ${axErr.response.statusText}`);
+      return err(
+        `Monarch API ${axErr.response.status}: ${axErr.response.statusText}`,
+      );
     }
     return err(e instanceof Error ? e.message : String(e));
   }
