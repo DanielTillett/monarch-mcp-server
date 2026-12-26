@@ -57,3 +57,7 @@ test('rejects duplicate inputs, invalid limits and malformed pages', async () =>
   await assert.rejects(call('search', { query: 'bad' }), /Invalid/);
   await assert.rejects(call('search', { query: 'offline' }), /503/);
 });
+
+test('rejects an incomplete first page', async () => {
+  await assert.rejects(call('search', { query: 'incomplete' }), /Invalid Monarch/i);
+});

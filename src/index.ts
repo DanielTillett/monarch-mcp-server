@@ -60,6 +60,7 @@ api.interceptors.response.use((response) => {
   } else if (
     !Number.isInteger(data?.total) ||
     !Array.isArray(data.items) ||
+    (data.total > 0 && !data.items.length) ||
     data.items.some((item: any) =>
       response.config.url === '/search'
         ? !item?.id
